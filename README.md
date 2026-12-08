@@ -4,6 +4,12 @@ After every shot, this pulls the Square's **own high-speed camera frames** aroun
 
 The replay is ready about 2 seconds after impact. It loops until your next shot, and every clip is also saved as a GIF.
 
+<p align="center"><img src="docs/replay.gif" width="480" alt="Slow-motion replay of a shot from the Square's camera, zoomed in on the ball"></p>
+
+![The viewer: replay paused just after impact, with the Square's shot data and a plain-English read underneath](docs/viewer.png)
+
+*The viewer, paused one frame after the Square detected the shot. The yellow ring marks the ball. The numbers underneath are an example of the Square's own shot analysis.*
+
 > **Unofficial.** This isn't from Square Golf. It uses a debugging connection that the Square exposes over USB.
 > - **Firmware:** it only starts on firmware it has been checked against (see [Firmware check](#firmware-check)).
 > - **Warranty:** use it at your own risk.
@@ -75,6 +81,10 @@ If yours doesn't match, the server prints `unknown Square firmware (shot program
    - After `HG_Send_ClubData`, the shot data has already gone to GSPro. At that point `square/sqcam.sh` briefly attaches gdb to the shot program.
    - It makes the program itself call `fopen`/`fwrite`/`fclose` to write frames `bgn-20 … end+8` of camera 0 to `/tmp/sqcam/shot_N.raw`.
    - That pauses the shot program for about 0.65 s, before the camera restarts, so shots aren't missed.
+
+   ![Six consecutive camera frames around contact, zoomed in on the ball](docs/impact-frames.png)
+
+   *Consecutive frames from one clip, zoomed 2× on the ball. Frame 0 is where the Square detects the shot. The clubhead arrives at +1, and by +2 the ball has launched.*
 5. **On the PC.** `square_cam.py`:
    - polls for new clips over adb and pulls each one (about 3.4 MB, about 0.8 s);
    - brightens the dark IR frames with one contrast curve for the whole clip;
