@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Square Impact Replay</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #eee; font-family: "Segoe UI", system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; }
+  #wrap { position: relative; }
+  canvas { display: block; border-radius: 10px; background: #111; }
+  .lbl { position: absolute; left: 14px; top: 10px; font-size: 20px; letter-spacing: 2px; color: #9a9a9a; text-shadow: 0 0 4px #000; }
+  .zm { position: absolute; right: 14px; top: 12px; font-size: 13px; letter-spacing: 1px; color: #9a9a9a; text-shadow: 0 0 4px #000; }
+  .bar { height: 4px; margin-top: 6px; background: #333; border-radius: 2px; overflow: hidden; }
+  .bar i { display: block; height: 100%; width: 0; background: #ffd60a; }
+  #grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px 6px; font-variant-numeric: tabular-nums; }
+  #grid div { text-align: center; }
+  #grid b { display: block; font-size: 26px; font-weight: 600; color: #fff; }
+  #grid b small { font-size: 13px; font-weight: normal; color: #aaa; margin-left: 2px; }
+  #grid span { font-size: 11px; letter-spacing: 1px; color: #8a8a8a; }
+  #grid .good b { color: #2ecc71; } #grid .warn b { color: #ffd60a; } #grid .bad b { color: #ff8c1a; }
+  #why { font-size: 16px; line-height: 1.4; color: #ddd; }
+  #why div::before { content: "› "; color: #ffd60a; }
+  #foot { position: fixed; bottom: 8px; left: 0; right: 0; text-align: center; font-size: 13px; color: #777; }
+  #status { color: #2ecc71; }
+  kbd { background: #222; border-radius: 4px; padding: 0 5px; font-family: inherit; color: #bbb; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="cv" width="640" height="480"></canvas>
+  <div class="lbl" id="lbl">REPLAY</div><div class="zm" id="zm"></div>
+  <div class="bar"><i id="bar"></i></div>
+</div>
+<div id="grid"></div>
+<div id="why"></div>
+<div id="foot"><span id="status">Connecting to replay server...</span> &nbsp;·&nbsp;
+  <kbd>Space</kbd> replay &nbsp;<kbd>P</kbd> pause &nbsp;<kbd>←</kbd><kbd>→</kbd> step &nbsp;<kbd>Z</kbd> zoom &nbsp;<kbd>O</kbd> speed</div>
+<script>
+const PORT = 8765;                       // must match replay_server.py --port
+const KEY = "sqReplay.v1";
+const ZOOMS = [1, 1.5, 2, 2.5, 3], SLOWS = [1, 1.6, 2.4], SLOW_NAMES = ["SLOW", "SLOWER", "SLOWEST"];
+const S = Object.assign({ zoom: 2, slow: 0 }, JSON.parse(localStorage.getItem(KEY) || "{}"));
+const save = () => localStorage.setItem(KEY, JSON.stringify(S));
+const $ = (id) => document.getElementById(id);
+const cv = $("cv"), ctx = cv.getContext("2d");
+ctx.imageSmoothingQuality = "high";
+
+let clip = null, imgs = [], timer = null, frame = 0, paused = false;
+
+function fit() {          // canvas as big as the window allows, leaving room for the data below
+  const w = Math.min(window.innerWidth - 40, (window.innerHeight - 260) * 4 / 3);
+  cv.style.width = Math.max(320, w) + "px"; cv.style.height = Math.max(240, w * 3 / 4) + "px";
+  $("grid").style.width = cv.style.width; $("why").style.width = cv.style.width;
+}
+window.addEventListener("resize", fit); fit();
+
+function crop() {         // zoom around where the ball sat, with room above it for the club and launch
+  const w = clip.w || 320, h = clip.h || 240, z = clip.ball ? S.zoom : 1, cw = w / z, ch = h / z;
+  const [bx, by] = clip.ball || [w / 2, h / 2];
+  return [Math.min(w - cw, Math.max(0, bx - cw / 2)), Math.min(h - ch, Math.max(0, by - ch * 0.6)), cw, ch];
+}
+function draw(i) {
+  const im = imgs[i]; if (!im || !im.complete) return;
+  const [x, y, cw, ch] = crop();
+  ctx.drawImage(im, x, y, cw, ch, 0, 0, cv.width, cv.height);
+  const k = clip.impact;
+  if (clip.ball && i >= k - 1 && i <= k + 2) {    // ring on the ball at impact
+    const s = cv.width / cw;
+    ctx.strokeStyle = "rgba(255,214,10,.85)"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc((clip.ball[0] - x) * s, (clip.ball[1] - y) * s, 9 * s, 0, Math.PI * 2); ctx.stroke();
+  }
+  const near = i >= k - 1 && i <= k + 3;
+  $("lbl").textContent = paused ? `PAUSED  ${i - k >= 0 ? "+" : ""}${i - k}` : near ? "IMPACT" : "REPLAY";
+  $("lbl").style.color = near ? "#ffd60a" : "#9a9a9a";
+  $("bar").style.width = ((i + 1) / imgs.length * 100) + "%";
+}
+function delay(i) {       // steady downswing, very slow through impact, then the ball leaving
+  const k = clip.impact, m = SLOWS[S.slow] || 1;
+  if (i >= k - 2 && i <= k + 4) return 400 * m;
+  if (i >= k - 8 && i <= k + 12) return 180 * m;
+  return 110 * m;
+}
+function stop() { clearTimeout(timer); timer = null; }
+function play(from = 0) { // loops until the next shot, with a pause on the last frame
+  if (!clip || !imgs.length) return;
+  stop(); paused = false; frame = from;
+  const step = () => {
+    draw(frame); frame++;
+    if (frame >= imgs.length) { frame = 0; timer = setTimeout(step, 1500); return; }
+    timer = setTimeout(step, delay(frame - 1));
+  };
+  step();
+}
+function togglePause() {
+  if (!clip) return;
+  if (paused) { play(frame); return; }
+  stop(); paused = true; frame = Math.max(0, frame - 1); draw(frame);
+}
+function stepFrame(n) {
+  if (!clip) return;
+  stop(); paused = true; frame = (frame + n + imgs.length) % imgs.length; draw(frame);
+}
+function showZoom() { $("zm").textContent = `${clip?.ball ? S.zoom : 1}× · ${SLOW_NAMES[S.slow]}`; }
+
+/* ---------- the Square's own analysis of the shot ---------- */
+const f1 = (v) => (Math.round(v * 10) / 10).toFixed(1);
+const cls = (v, good, warn) => Math.abs(v) <= good ? "good" : Math.abs(v) <= warn ? "warn" : "bad";
+const chip = (label, value, unit, c = "") => `<div class="${c}"><b>${value}<small>${unit}</small></b><span>${label}</span></div>`;
+function renderData(d) {
+  if (!d || d.ballSpeed == null) { $("grid").innerHTML = ""; $("why").innerHTML = ""; return; }
+  const iron = d.loft == null || d.loft > 16;       // dynamic loft: woods and driver are low
+  const h = [
+    chip("BALL SPEED", f1(d.ballSpeed), "mph"),
+    chip("CLUB SPEED", d.clubSpeedEst != null ? "~" + Math.round(d.clubSpeedEst) : "--", "mph est"),
+    chip("LAUNCH", f1(d.launch ?? 0), "°"),
+    chip("SPIN", d.spin != null ? Math.round(d.spin) : "--", "rpm"),
+    chip("DYN LOFT", d.loft != null ? f1(d.loft) : "--", "°"),
+  ];
+  if (d.path != null) h.push(chip("CLUB PATH", f1(Math.abs(d.path)), d.path < 0 ? "O-I" : "I-O", cls(d.path, 2.5, 5)));
+  if (d.face != null) h.push(chip("FACE", f1(Math.abs(d.face)), d.face > 0 ? "open" : "closed", cls(d.face, 2, 4)));
+  if (d.faceToPath != null) h.push(chip("FACE TO PATH", f1(Math.abs(d.faceToPath)), d.faceToPath > 0 ? "open" : "closed", cls(d.faceToPath, 2.5, 5)));
+  if (d.aoa != null) {
+    const ok = iron ? (d.aoa <= -2 ? "good" : d.aoa <= 0 ? "warn" : "bad") : (d.aoa >= 0 ? "good" : d.aoa >= -2 ? "warn" : "bad");
+    h.push(chip("ATTACK", f1(Math.abs(d.aoa)), d.aoa < 0 ? "down" : "up", ok));
+  }
+  if (d.launchDir != null) h.push(chip("START LINE", f1(Math.abs(d.launchDir)), Math.abs(d.launchDir) < 0.5 ? "" : d.launchDir > 0 ? "right" : "left", cls(d.launchDir, 2, 5)));
+  $("grid").innerHTML = h.join("");
+
+  const t = [];       // plain-English read (right-handed golfer)
+  if (d.faceToPath != null && d.path != null) {
+    const fp = d.faceToPath, a = Math.abs(fp);
+    const curve = a < 2 ? "very little curve" : fp > 0 ? (a > 6 ? "slice spin" : "a fade") : (a > 6 ? "hook spin" : "a draw");
+    const pathTxt = Math.abs(d.path) < 1 ? "a neutral path" : `a ${f1(Math.abs(d.path))}° ${d.path < 0 ? "out-to-in" : "in-to-out"} path`;
+    t.push(`Face ${f1(a)}° ${fp > 0 ? "open" : "closed"} to ${pathTxt} → ${curve}.`);
+  }
+  if (d.aoa != null) {
+    if (iron) t.push(d.aoa <= -2 ? `Good descending strike (${f1(-d.aoa)}° down).`
+                   : d.aoa <= 0 ? `Shallow strike (${f1(-d.aoa)}° down): irons like 3–5° down. Ball first, then turf.`
+                   : `Hitting up ${f1(d.aoa)}° on an iron: weight forward, ball a touch further back.`);
+    else t.push(d.aoa >= 0 ? `Hitting up ${f1(d.aoa)}°: good for the driver.` : `Hitting down ${f1(-d.aoa)}° with the driver: tee it higher, ball forward.`);
+  }
+  if (d.launchDir != null && Math.abs(d.launchDir) >= 2) t.push(`Started ${f1(Math.abs(d.launchDir))}° ${d.launchDir > 0 ? "right" : "left"}: that's mostly the face at impact.`);
+  $("why").innerHTML = t.map((x) => `<div>${x}</div>`).join("");
+}
+
+function load(c) {
+  clip = c; stop(); paused = false;
+  imgs = c.frames.map((src) => { const im = new Image(); im.src = src; return im; });
+  renderData(c.data); showZoom();
+  Promise.all(imgs.map((im) => im.decode().catch(() => {}))).then(() => { if (clip === c) play(); });
+}
+
+window.addEventListener("keydown", (e) => {
+  const k = e.key.toLowerCase();
+  if (k === " " || k === "i") { e.preventDefault(); play(); }
+  else if (k === "p") togglePause();
+  else if (k === "arrowright") stepFrame(1);
+  else if (k === "arrowleft") stepFrame(-1);
+  else if (k === "z") { S.zoom = ZOOMS[(ZOOMS.indexOf(S.zoom) + (e.shiftKey ? -1 : 1) + ZOOMS.length) % ZOOMS.length] || 2; save(); showZoom(); if (paused) draw(frame); }
+  else if (k === "o") { S.slow = (S.slow + 1) % SLOWS.length; save(); showZoom(); }
+});
+
+(function connect() {
+  const ws = new WebSocket(`ws://127.0.0.1:${PORT}`);
+  ws.onmessage = (m) => { try {
+    const d = JSON.parse(m.data);
+    if (d.Status) $("status").textContent = d.Status;
+    if (d.Replay) load(d.Replay);
+  } catch (e) { console.error(e); } };
+  ws.onclose = () => { $("status").textContent = "Replay server not running. Start it with: python replay_server.py"; setTimeout(connect, 3000); };
+})();
+
+// placeholder until the first shot
+ctx.fillStyle = "#1a1a1a"; ctx.fillRect(0, 0, cv.width, cv.height);
+ctx.fillStyle = "#666"; ctx.font = "26px sans-serif"; ctx.textAlign = "center";
+ctx.fillText("Hit a shot: the impact replay shows here", cv.width / 2, cv.height / 2);
+</script>
+</body>
+</html>

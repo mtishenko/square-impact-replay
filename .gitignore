@@ -1,0 +1,8 @@
+__pycache__/
+*.log
+replays/
+lib/
+platform-tools/
+*.raw
+*.img
+myhm3dot*
